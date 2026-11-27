@@ -1,0 +1,734 @@
+diff --git a/ArduSub/Parameters.cpp b/ArduSub/Parameters.cpp
+--- a/ArduSub/Parameters.cpp
++++ b/ArduSub/Parameters.cpp
+@@ -343,9 +343,9 @@
+     // @DisplayName: Frame configuration
+     // @Description: Set this parameter according to your vehicle/motor configuration
+     // @User: Standard
+     // @RebootRequired: True
+-    // @Values: 0:BlueROV1, 1:Vectored, 2:Vectored_6DOF, 3:Vectored_6DOF_90, 4:SimpleROV-3, 5:SimpleROV-4, 6:SimpleROV-5, 7:Custom
++    // @Values: 0:BlueROV1, 1:Vectored, 2:Vectored_6DOF, 3:Vectored_6DOF_90, 4:SimpleROV-3, 5:SimpleROV-4, 6:SimpleROV-5, 7:Custom, 8:Vectored_6_Custom
+     GSCALAR(frame_configuration, "FRAME_CONFIG", AP_Motors6DOF::SUB_FRAME_VECTORED),
+ 
+     // @Group: BTN0_
+     // @Path: ../libraries/AP_JSButton/AP_JSButton.cpp
+diff --git a/libraries/AP_Motors/AP_Motors6DOF.h b/libraries/AP_Motors/AP_Motors6DOF.h
+--- a/libraries/AP_Motors/AP_Motors6DOF.h
++++ b/libraries/AP_Motors/AP_Motors6DOF.h
+@@ -10,8 +10,9 @@
+ #include <AP_Common/AP_Common.h>
+ #include <AP_Math/AP_Math.h>        // ArduPilot Mega Vector/Matrix math Library
+ #include <RC_Channel/RC_Channel.h>     // RC Channel Library
+ #include "AP_MotorsMatrix.h"
++#include "AP_Motors6DOF_Vectored6.h"
+ 
+ /// @class      AP_MotorsMatrix
+ class AP_Motors6DOF : public AP_MotorsMatrix {
+ public:
+@@ -29,9 +30,10 @@
+         SUB_FRAME_VECTORED_6DOF_90DEG,
+         SUB_FRAME_SIMPLEROV_3,
+         SUB_FRAME_SIMPLEROV_4,
+         SUB_FRAME_SIMPLEROV_5,
+-        SUB_FRAME_CUSTOM
++        SUB_FRAME_CUSTOM,
++        SUB_FRAME_VECTORED_6_CUSTOM
+     } sub_frame_t;
+ 
+     // Override parent
+     void setup_motors(motor_frame_class frame_class, motor_frame_type frame_type) override;
+@@ -73,8 +75,13 @@
+ 
+     float               _forward_factor[AP_MOTORS_MAX_NUM_MOTORS]; // each motors contribution to forward/backward
+     float               _lateral_factor[AP_MOTORS_MAX_NUM_MOTORS];  // each motors contribution to lateral (left/right)
+ 
++    // geometric mixer for SUB_FRAME_VECTORED_6_CUSTOM, mapping
++    // [surge, sway, heave_up, roll, pitch, yaw] to motor thrust
++    float               _custom_mix[AP_Motors6DOF_Vectored6::NUM_MOTORS][AP_Motors6DOF_Vectored6::NUM_AXES];
++    bool                _custom_mix_valid;
++
+     float _max_throttle = 1.0f;
+     // current limiting
+     float _output_limited = 1.0f;
+     float _batt_current_last = 0.0f;
+diff --git a/libraries/AP_Motors/AP_Motors6DOF.cpp b/libraries/AP_Motors/AP_Motors6DOF.cpp
+--- a/libraries/AP_Motors/AP_Motors6DOF.cpp
++++ b/libraries/AP_Motors/AP_Motors6DOF.cpp
+@@ -130,8 +130,10 @@
+     // remove existing motors
+     for (int8_t i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
+         remove_motor(i);
+     }
++
++    _custom_mix_valid = false;
+ 
+     // hard coded config for supported frames
+     switch ((sub_frame_t)frame_class) {
+         //                 Motor #              Roll Factor     Pitch Factor    Yaw Factor      Throttle Factor     Forward Factor      Lateral Factor  Testing Order
+@@ -178,8 +180,26 @@
+         add_motor_raw_6dof(AP_MOTORS_MOT_5,     1.0f,           0,              0,              -1.0f,              0,                  0,              5);
+         add_motor_raw_6dof(AP_MOTORS_MOT_6,     -1.0f,          0,              0,              -1.0f,              0,                  0,              6);
+         break;
+ 
++    case SUB_FRAME_VECTORED_6_CUSTOM:
++        _frame_class_string = "VECTORED_6_CUSTOM";
++        // Geometric mixer for the 6-thruster vectored frame.  The per-motor
++        // factors below are only used by motor direction detection and by the
++        // generic 6DOF mixer; the actual mixing uses _custom_mix.
++        _custom_mix_valid = AP_Motors6DOF_Vectored6::build(_custom_mix);
++        if (!_custom_mix_valid) {
++            hal.console->printf("Vectored6: mixer init failed\n");
++        }
++        //                 Motor #              Roll Factor     Pitch Factor    Yaw Factor      Throttle Factor     Forward Factor      Lateral Factor  Testing Order
++        add_motor_raw_6dof(AP_MOTORS_MOT_1,     -1.0f,          -1.0f,          1.0f,           -0.7071f,           0,                  0.7071f,        1);
++        add_motor_raw_6dof(AP_MOTORS_MOT_2,     1.0f,           -1.0f,          -1.0f,          -0.7071f,           0,                  -0.7071f,       2);
++        add_motor_raw_6dof(AP_MOTORS_MOT_3,     1.0f,           -1.0f,          -1.0f,          0.7071f,            0,                  0.7071f,        3);
++        add_motor_raw_6dof(AP_MOTORS_MOT_4,     -1.0f,          -1.0f,          1.0f,           0.7071f,            0,                  -0.7071f,       4);
++        add_motor_raw_6dof(AP_MOTORS_MOT_5,     0,              1.0f,           -1.0f,          0,                  -1.0f,              0,              5);
++        add_motor_raw_6dof(AP_MOTORS_MOT_6,     0,              1.0f,           1.0f,           0,                  -1.0f,              0,              6);
++        break;
++
+     case SUB_FRAME_CUSTOM:
+         // Put your custom motor setup here
+         //break;
+ 
+@@ -301,9 +321,42 @@
+         throttle_thrust = _throttle_thrust_max;
+         limit.throttle_upper = true;
+     }
+ 
+-    if ((sub_frame_t)_active_frame_class == SUB_FRAME_VECTORED_6DOF) {
++    if ((sub_frame_t)_active_frame_class == SUB_FRAME_VECTORED_6_CUSTOM) {
++        // Geometric mixer: each control axis maps to a fixed combination of
++        // motor thrusts, so there is no cross-coupling between axes.
++        // _max_throttle is set by the depth-holding modes (SURFACE_MAX_THR) to
++        // attenuate upwards thrust near the surface.
++        throttle_thrust = constrain_float(throttle_thrust, -1.0f, _max_throttle);
++
++        if (!_custom_mix_valid) {
++            for (uint8_t i = 0; i < AP_MOTORS_MAX_NUM_MOTORS; i++) {
++                _thrust_rpyt_out[i] = 0.0f;
++            }
++        } else {
++            const float cmd[AP_Motors6DOF_Vectored6::NUM_AXES] = {
++                forward_thrust, lateral_thrust, throttle_thrust, roll_thrust, pitch_thrust, yaw_thrust
++            };
++            float motor_out[AP_Motors6DOF_Vectored6::NUM_MOTORS];
++            const AP_Motors6DOF_Vectored6::MixResult result = AP_Motors6DOF_Vectored6::mix(_custom_mix, cmd, motor_out);
++
++            for (uint8_t i = 0; i < AP_MOTORS_MAX_NUM_MOTORS; i++) {
++                if (i < AP_Motors6DOF_Vectored6::NUM_MOTORS && motor_enabled[i]) {
++                    _thrust_rpyt_out[i] = constrain_float(_motor_reverse[i] * motor_out[i], -1.0f, 1.0f);
++                } else {
++                    _thrust_rpyt_out[i] = 0.0f;
++                }
++            }
++
++            // tell the attitude controllers that their outputs were clipped
++            if (result.saturated) {
++                limit.roll = true;
++                limit.pitch = true;
++                limit.yaw = true;
++            }
++        }
++    } else if ((sub_frame_t)_active_frame_class == SUB_FRAME_VECTORED_6DOF) {
+         // Band Aid fix for motor normalization issues.
+         // TODO: find a global solution for managing saturation that works for all vehicles
+         float rpt_out[AP_MOTORS_MAX_NUM_MOTORS]; // buffer so we don't have to multiply coefficients multiple times.
+         float yfl_out[AP_MOTORS_MAX_NUM_MOTORS]; // 3 linear DOF mix for each motor
+diff --git a/libraries/AP_Motors/AP_Motors6DOF_Vectored6.h b/libraries/AP_Motors/AP_Motors6DOF_Vectored6.h
+new file mode 100644
+--- /dev/null
++++ b/libraries/AP_Motors/AP_Motors6DOF_Vectored6.h
+@@ -0,0 +1,99 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/// @file AP_Motors6DOF_Vectored6.h
++/// @brief Mixer for the six-thruster vectored ROV frame
++///
++/// Vehicle geometry, given in the user frame (x forward, y left, z up,
++/// millimetres) and converted to the ArduPilot body frame (x forward,
++/// y right, z down, metres) inside this file:
++///
++///   motor 1  (+90, +115, 0)  thrust (0, -1, -1)   front-left,  right+down
++///   motor 2  (+90, -115, 0)  thrust (0, +1, -1)   front-right, left+down
++///   motor 3  (-90, +115, 0)  thrust (0, -1, +1)   rear-left,   right+up
++///   motor 4  (-90, -115, 0)  thrust (0, +1, +1)   rear-right,  left+up
++///   motor 5  (  0, +120, 65) thrust (-1, 0, 0)    left,        backwards
++///   motor 6  (  0, -120, 65) thrust (-1, 0, 0)    right,       backwards
++///
++/// The four corner thrusters are angled 45 degrees in the body y-z plane
++/// (heave plus roll/pitch/yaw authority), the two side thrusters are aligned
++/// with the x axis (surge plus yaw).  The 6x6 wrench matrix is invertible, so
++/// the frame is fully actuated in six degrees of freedom.
++///
++/// This file deliberately has no ArduPilot dependencies so that the mixer can
++/// be built and checked on a host (see Tools/sub_vectored6).
++#pragma once
++
++#include <math.h>
++#include <stdint.h>
++
++class AP_Motors6DOF_Vectored6 {
++public:
++    static constexpr uint8_t NUM_MOTORS = 6;
++    static constexpr uint8_t NUM_AXES = 6;
++
++    // Virtual control axes, all in the range -1 to +1
++    enum Axis : uint8_t {
++        AXIS_SURGE = 0,     // +x, forward
++        AXIS_SWAY,          // +y, right
++        AXIS_HEAVE_UP,      // -z, up
++        AXIS_ROLL,          // positive roll, right side down
++        AXIS_PITCH,         // positive pitch, nose up
++        AXIS_YAW,           // positive yaw, nose right
++    };
++
++    struct MixResult {
++        // scale applied to the complete command vector after prioritisation
++        float scale;
++        // true if surge/sway were reduced to keep the mixer inside its limits
++        bool horizontal_limited;
++        // true if the outputs still had to be scaled after that
++        bool saturated;
++    };
++
++    // Build the normalised mixer M, mapping control axes to motor thrust:
++    //   out[i] = sum over j of mix[i][j] * cmd[j]
++    // Each column is scaled so that a full-scale command on that axis uses
++    // the full range of at least one motor.  Returns false if the geometry
++    // cannot be inverted.
++    static bool build(float mix[NUM_MOTORS][NUM_AXES]);
++
++    // Apply the mixer.  If the requested six-axis command cannot be produced,
++    // surge and sway are reduced first (they do not affect attitude or depth),
++    // and only then is the complete command scaled down.
++    static MixResult mix(const float mix[NUM_MOTORS][NUM_AXES],
++                         const float cmd[NUM_AXES],
++                         float motor_out[NUM_MOTORS]);
++
++    // Wrench produced by the given motor thrusts.  Order is
++    // [Fx, Fy, F_up, Mx, My, Mz], with force in units of one motor's maximum
++    // thrust and torque in units of max thrust * metre.
++    static void wrench_from_motors(const float motor_out[NUM_MOTORS], float wrench[NUM_AXES]);
++
++private:
++    struct MotorGeometry {
++        float x;
++        float y;
++        float z;
++        float dx;
++        float dy;
++        float dz;
++    };
++
++    // ArduPilot body frame, metres and unit direction vectors
++    static const MotorGeometry &geometry(uint8_t motor);
++    static bool build_wrench_matrix(float wrench[NUM_AXES][NUM_MOTORS]);
++    static bool invert(const float matrix[NUM_AXES][NUM_MOTORS], float inverse[NUM_MOTORS][NUM_AXES]);
++};
+diff --git a/libraries/AP_Motors/AP_Motors6DOF_Vectored6.cpp b/libraries/AP_Motors/AP_Motors6DOF_Vectored6.cpp
+new file mode 100644
+--- /dev/null
++++ b/libraries/AP_Motors/AP_Motors6DOF_Vectored6.cpp
+@@ -0,0 +1,259 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/// @file AP_Motors6DOF_Vectored6.cpp
++/// @brief Mixer for the six-thruster vectored ROV frame
++
++#include "AP_Motors6DOF_Vectored6.h"
++
++const AP_Motors6DOF_Vectored6::MotorGeometry &AP_Motors6DOF_Vectored6::geometry(uint8_t motor)
++{
++    // ArduPilot body frame: x forward, y right, z down.  The source table is
++    // in the user frame (x forward, y left, z up), hence the sign changes on
++    // y and z.  Directions are unit vectors; cos(45deg) = 0.70710678.
++    static const MotorGeometry motors[NUM_MOTORS] = {
++        { 0.090f, -0.115f,  0.000f,  0.0f,        0.70710678f,  0.70710678f }, // 1 front-left
++        { 0.090f,  0.115f,  0.000f,  0.0f,       -0.70710678f,  0.70710678f }, // 2 front-right
++        {-0.090f, -0.115f,  0.000f,  0.0f,        0.70710678f, -0.70710678f }, // 3 rear-left
++        {-0.090f,  0.115f,  0.000f,  0.0f,       -0.70710678f, -0.70710678f }, // 4 rear-right
++        { 0.000f, -0.120f, -0.065f, -1.0f,        0.0f,          0.0f        }, // 5 left
++        { 0.000f,  0.120f, -0.065f, -1.0f,        0.0f,          0.0f        }, // 6 right
++    };
++    return motors[motor];
++}
++
++bool AP_Motors6DOF_Vectored6::build_wrench_matrix(float wrench[NUM_AXES][NUM_MOTORS])
++{
++    for (uint8_t i = 0; i < NUM_MOTORS; i++) {
++        const MotorGeometry &g = geometry(i);
++
++        // Force part
++        wrench[0][i] = g.dx;
++        wrench[1][i] = g.dy;
++        wrench[2][i] = g.dz;
++
++        // Torque part, r x F
++        wrench[3][i] = g.y * g.dz - g.z * g.dy;
++        wrench[4][i] = g.z * g.dx - g.x * g.dz;
++        wrench[5][i] = g.x * g.dy - g.y * g.dx;
++
++        // A thrust vector must have unit length
++        const float len = sqrtf(g.dx * g.dx + g.dy * g.dy + g.dz * g.dz);
++        if (fabsf(len - 1.0f) > 1.0e-4f) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool AP_Motors6DOF_Vectored6::invert(const float matrix[NUM_AXES][NUM_MOTORS],
++                                     float inverse[NUM_MOTORS][NUM_AXES])
++{
++    // Gauss-Jordan elimination with partial pivoting on a 6x12 augmented matrix
++    float aug[NUM_MOTORS][2 * NUM_AXES];
++    for (uint8_t row = 0; row < NUM_MOTORS; row++) {
++        for (uint8_t col = 0; col < NUM_AXES; col++) {
++            aug[row][col] = matrix[row][col];
++            aug[row][col + NUM_AXES] = (row == col) ? 1.0f : 0.0f;
++        }
++    }
++
++    for (uint8_t col = 0; col < NUM_AXES; col++) {
++        // find the largest pivot in this column
++        uint8_t pivot = col;
++        float pivot_value = fabsf(aug[col][col]);
++        for (uint8_t row = col + 1; row < NUM_MOTORS; row++) {
++            const float value = fabsf(aug[row][col]);
++            if (value > pivot_value) {
++                pivot_value = value;
++                pivot = row;
++            }
++        }
++        if (pivot_value < 1.0e-6f) {
++            return false;
++        }
++        if (pivot != col) {
++            for (uint8_t k = 0; k < 2 * NUM_AXES; k++) {
++                const float tmp = aug[col][k];
++                aug[col][k] = aug[pivot][k];
++                aug[pivot][k] = tmp;
++            }
++        }
++
++        // normalise the pivot row
++        const float scale = 1.0f / aug[col][col];
++        for (uint8_t k = 0; k < 2 * NUM_AXES; k++) {
++            aug[col][k] *= scale;
++        }
++
++        // eliminate the other rows
++        for (uint8_t row = 0; row < NUM_MOTORS; row++) {
++            if (row == col) {
++                continue;
++            }
++            const float factor = aug[row][col];
++            if (fabsf(factor) < 1.0e-9f) {
++                continue;
++            }
++            for (uint8_t k = 0; k < 2 * NUM_AXES; k++) {
++                aug[row][k] -= factor * aug[col][k];
++            }
++        }
++    }
++
++    for (uint8_t row = 0; row < NUM_MOTORS; row++) {
++        for (uint8_t col = 0; col < NUM_AXES; col++) {
++            inverse[row][col] = aug[row][col + NUM_AXES];
++        }
++    }
++    return true;
++}
++
++bool AP_Motors6DOF_Vectored6::build(float mix[NUM_MOTORS][NUM_AXES])
++{
++    float wrench[NUM_AXES][NUM_MOTORS];
++    if (!build_wrench_matrix(wrench)) {
++        return false;
++    }
++
++    float inverse[NUM_MOTORS][NUM_AXES];
++    if (!invert(wrench, inverse)) {
++        return false;
++    }
++
++    // Normalise each axis so that a +-1 command drives at least one motor to
++    // its limit, and flip the heave axis so positive means upwards (the
++    // wrench matrix is down-positive).
++    for (uint8_t axis = 0; axis < NUM_AXES; axis++) {
++        float max_abs = 0.0f;
++        for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++            const float value = fabsf(inverse[motor][axis]);
++            if (value > max_abs) {
++                max_abs = value;
++            }
++        }
++        if (max_abs < 1.0e-6f) {
++            return false;
++        }
++        const float scale = 1.0f / max_abs;
++        for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++            const float value = inverse[motor][axis] * scale;
++            mix[motor][axis] = (axis == AXIS_HEAVE_UP) ? -value : value;
++        }
++    }
++
++    // Verify that the mixer reconstructs the intended (scaled) wrench.  This
++    // catches an ill-conditioned or mistyped geometry at start-up.
++    for (uint8_t axis = 0; axis < NUM_AXES; axis++) {
++        for (uint8_t row = 0; row < NUM_AXES; row++) {
++            float value = 0.0f;
++            for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++                value += wrench[row][motor] * mix[motor][axis];
++            }
++            const bool diagonal = (row == axis);
++            if (diagonal) {
++                // heave is reported up-positive, so its wrench entry is negative
++                const bool sign_ok = (axis == AXIS_HEAVE_UP) ? (value < 0.0f) : (value > 0.0f);
++                if (!sign_ok || fabsf(value) < 1.0e-4f) {
++                    return false;
++                }
++            } else if (fabsf(value) > 1.0e-3f) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++AP_Motors6DOF_Vectored6::MixResult AP_Motors6DOF_Vectored6::mix(const float mix[NUM_MOTORS][NUM_AXES],
++                                                                const float cmd[NUM_AXES],
++                                                                float motor_out[NUM_MOTORS])
++{
++    MixResult result = { 1.0f, false, false };
++
++    // Split the command into the part that is traded away on saturation
++    // (surge and sway) and everything else (heave, roll, pitch, yaw).
++    float horizontal[NUM_MOTORS];
++    float rest[NUM_MOTORS];
++    for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++        horizontal[motor] = mix[motor][AXIS_SURGE] * cmd[AXIS_SURGE] +
++                            mix[motor][AXIS_SWAY] * cmd[AXIS_SWAY];
++        rest[motor] = mix[motor][AXIS_HEAVE_UP] * cmd[AXIS_HEAVE_UP] +
++                      mix[motor][AXIS_ROLL] * cmd[AXIS_ROLL] +
++                      mix[motor][AXIS_PITCH] * cmd[AXIS_PITCH] +
++                      mix[motor][AXIS_YAW] * cmd[AXIS_YAW];
++    }
++
++    // Largest fraction of the horizontal command that keeps every motor
++    // within +-1.  For each motor |rest + k * horizontal| <= 1 gives an
++    // interval of valid k values; the smallest upper bound wins.
++    float k = 1.0f;
++    for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++        if (fabsf(horizontal[motor]) > 1.0e-6f) {
++            const float k0 = (-1.0f - rest[motor]) / horizontal[motor];
++            const float k1 = (1.0f - rest[motor]) / horizontal[motor];
++            const float upper = k0 > k1 ? k0 : k1;
++            if (upper < k) {
++                k = upper;
++            }
++        } else if (fabsf(rest[motor]) > 1.0f) {
++            k = 0.0f;
++        }
++    }
++    if (k < 0.0f) {
++        k = 0.0f;
++    }
++    if (k > 1.0f) {
++        k = 1.0f;
++    }
++    result.horizontal_limited = (k < 1.0f);
++
++    // Final motor outputs and a whole-command scale if even the prioritised
++    // solution does not fit (for example full heave plus full pitch).
++    float max_abs = 0.0f;
++    for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++        motor_out[motor] = rest[motor] + k * horizontal[motor];
++        const float value = fabsf(motor_out[motor]);
++        if (value > max_abs) {
++            max_abs = value;
++        }
++    }
++    if (max_abs > 1.0f) {
++        result.scale = 1.0f / max_abs;
++        result.saturated = true;
++        for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++            motor_out[motor] *= result.scale;
++        }
++    }
++    return result;
++}
++
++void AP_Motors6DOF_Vectored6::wrench_from_motors(const float motor_out[NUM_MOTORS], float wrench[NUM_AXES])
++{
++    for (uint8_t axis = 0; axis < NUM_AXES; axis++) {
++        wrench[axis] = 0.0f;
++    }
++    for (uint8_t motor = 0; motor < NUM_MOTORS; motor++) {
++        const MotorGeometry &g = geometry(motor);
++        const float thrust = motor_out[motor];
++        wrench[AXIS_SURGE] += g.dx * thrust;
++        wrench[AXIS_SWAY] += g.dy * thrust;
++        // report vertical force as up-positive
++        wrench[AXIS_HEAVE_UP] -= g.dz * thrust;
++        wrench[AXIS_ROLL] += (g.y * g.dz - g.z * g.dy) * thrust;
++        wrench[AXIS_PITCH] += (g.z * g.dx - g.x * g.dz) * thrust;
++        wrench[AXIS_YAW] += (g.x * g.dy - g.y * g.dx) * thrust;
++    }
++}
+diff --git a/Tools/sub_vectored6/vectored6_selftest.cpp b/Tools/sub_vectored6/vectored6_selftest.cpp
+new file mode 100644
+--- /dev/null
++++ b/Tools/sub_vectored6/vectored6_selftest.cpp
+@@ -0,0 +1,169 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Host self-test for the 6-thruster vectored mixer.  This is not part of the
++// firmware build; it only checks the vehicle-independent mixer maths on a PC.
++//
++// Build (from the ArduPilot root, one command):
++//   g++ -std=c++11 -O2 -Wall -Wextra -I libraries
++//       Tools/sub_vectored6/vectored6_selftest.cpp
++//       libraries/AP_Motors/AP_Motors6DOF_Vectored6.cpp
++//       -o vectored6_selftest
++//   ./vectored6_selftest
++
++#include <AP_Motors/AP_Motors6DOF_Vectored6.h>
++
++#include <math.h>
++#include <stdio.h>
++
++static int failures;
++
++static void check(bool condition, const char *message)
++{
++    if (!condition) {
++        printf("FAIL: %s\n", message);
++        failures++;
++    }
++}
++
++static uint32_t rng_state = 0x12345678;
++
++static float frand()
++{
++    rng_state = rng_state * 1664525u + 1013904223u;
++    return ((rng_state >> 8) & 0xFFFFFF) / float(0x1000000);
++}
++
++static float max_abs(const float *values, uint8_t count)
++{
++    float result = 0.0f;
++    for (uint8_t i = 0; i < count; i++) {
++        result = fmaxf(result, fabsf(values[i]));
++    }
++    return result;
++}
++
++static void test_mixer()
++{
++    float mix[AP_Motors6DOF_Vectored6::NUM_MOTORS][AP_Motors6DOF_Vectored6::NUM_AXES];
++    const bool built = AP_Motors6DOF_Vectored6::build(mix);
++    check(built, "mixer matrix built");
++    if (!built) {
++        return;
++    }
++
++    printf("mixer matrix (rows motors 1-6, columns surge/sway/heave/roll/pitch/yaw):\n");
++    for (uint8_t motor = 0; motor < AP_Motors6DOF_Vectored6::NUM_MOTORS; motor++) {
++        for (uint8_t axis = 0; axis < AP_Motors6DOF_Vectored6::NUM_AXES; axis++) {
++            printf("% .5f ", mix[motor][axis]);
++        }
++        printf("\n");
++    }
++
++    // One axis at a time: every column must reach exactly full scale on at
++    // least one motor, without saturating.
++    for (uint8_t axis = 0; axis < AP_Motors6DOF_Vectored6::NUM_AXES; axis++) {
++        float cmd[AP_Motors6DOF_Vectored6::NUM_AXES] = {};
++        float out[AP_Motors6DOF_Vectored6::NUM_MOTORS];
++        cmd[axis] = 1.0f;
++        const AP_Motors6DOF_Vectored6::MixResult result =
++            AP_Motors6DOF_Vectored6::mix(mix, cmd, out);
++        check(fabsf(max_abs(out, AP_Motors6DOF_Vectored6::NUM_MOTORS) - 1.0f) < 1.0e-5f,
++              "axis command reaches full scale");
++        check(!result.saturated, "single axis command does not saturate");
++    }
++
++    // Spot checks for the signs of the physical layout
++    {
++        float cmd[AP_Motors6DOF_Vectored6::NUM_AXES] = {};
++        float out[AP_Motors6DOF_Vectored6::NUM_MOTORS];
++
++        cmd[AP_Motors6DOF_Vectored6::AXIS_HEAVE_UP] = 1.0f;
++        AP_Motors6DOF_Vectored6::mix(mix, cmd, out);
++        check(fabsf(out[0] + 1.0f) < 1.0e-5f && fabsf(out[1] + 1.0f) < 1.0e-5f &&
++              fabsf(out[2] - 1.0f) < 1.0e-5f && fabsf(out[3] - 1.0f) < 1.0e-5f,
++              "full heave drives the four corner thrusters");
++        check(fabsf(out[4]) < 1.0e-6f && fabsf(out[5]) < 1.0e-6f,
++              "full heave leaves the side thrusters at neutral");
++        float wrench[AP_Motors6DOF_Vectored6::NUM_AXES];
++        AP_Motors6DOF_Vectored6::wrench_from_motors(out, wrench);
++        check(fabsf(wrench[AP_Motors6DOF_Vectored6::AXIS_HEAVE_UP] - 2.828427f) < 1.0e-4f,
++              "full heave produces 2.83 units of upward thrust");
++
++        cmd[AP_Motors6DOF_Vectored6::AXIS_HEAVE_UP] = 0.0f;
++        cmd[AP_Motors6DOF_Vectored6::AXIS_YAW] = 1.0f;
++        AP_Motors6DOF_Vectored6::mix(mix, cmd, out);
++        check(fabsf(out[4] + 1.0f) < 1.0e-5f && fabsf(out[5] - 1.0f) < 1.0e-5f,
++              "positive yaw reverses the left thruster and runs the right one");
++        for (uint8_t motor = 0; motor < 4; motor++) {
++            check(fabsf(out[motor]) < 1.0e-6f, "yaw uses only the side thrusters");
++        }
++    }
++
++    // Scale factors that the normalised mixer must reproduce
++    const float axis_scale[AP_Motors6DOF_Vectored6::NUM_AXES] = {
++        2.0f, 2.828427f, 2.828427f, 0.306667f, 0.254558f, 0.24f
++    };
++
++    float worst_error = 0.0f;
++    for (int n = 0; n < 20000; n++) {
++        float cmd[AP_Motors6DOF_Vectored6::NUM_AXES];
++        float out[AP_Motors6DOF_Vectored6::NUM_MOTORS];
++        for (uint8_t axis = 0; axis < AP_Motors6DOF_Vectored6::NUM_AXES; axis++) {
++            cmd[axis] = 2.0f * frand() - 1.0f;
++        }
++        const AP_Motors6DOF_Vectored6::MixResult result =
++            AP_Motors6DOF_Vectored6::mix(mix, cmd, out);
++
++        check(max_abs(out, AP_Motors6DOF_Vectored6::NUM_MOTORS) <= 1.0001f,
++              "motor output never exceeds full scale");
++
++        float wrench[AP_Motors6DOF_Vectored6::NUM_AXES];
++        AP_Motors6DOF_Vectored6::wrench_from_motors(out, wrench);
++
++        if (!result.horizontal_limited && !result.saturated) {
++            for (uint8_t axis = 0; axis < AP_Motors6DOF_Vectored6::NUM_AXES; axis++) {
++                worst_error = fmaxf(worst_error, fabsf(wrench[axis] - axis_scale[axis] * cmd[axis]));
++            }
++        } else if (result.horizontal_limited && !result.saturated) {
++            // attitude and heave must still match exactly
++            for (uint8_t axis = AP_Motors6DOF_Vectored6::AXIS_HEAVE_UP;
++                 axis < AP_Motors6DOF_Vectored6::NUM_AXES; axis++) {
++                worst_error = fmaxf(worst_error, fabsf(wrench[axis] - axis_scale[axis] * cmd[axis]));
++            }
++            // surge and sway may only be reduced
++            check(fabsf(wrench[AP_Motors6DOF_Vectored6::AXIS_SURGE]) <=
++                  fabsf(axis_scale[AP_Motors6DOF_Vectored6::AXIS_SURGE] * cmd[AP_Motors6DOF_Vectored6::AXIS_SURGE]) + 1.0e-4f,
++                  "surge is not amplified when prioritised");
++            check(fabsf(wrench[AP_Motors6DOF_Vectored6::AXIS_SWAY]) <=
++                  fabsf(axis_scale[AP_Motors6DOF_Vectored6::AXIS_SWAY] * cmd[AP_Motors6DOF_Vectored6::AXIS_SWAY]) + 1.0e-4f,
++                  "sway is not amplified when prioritised");
++        }
++    }
++    printf("worst wrench reconstruction error: %.3g\n", worst_error);
++    check(worst_error < 2.0e-3f, "mixer reconstructs the requested wrench");
++}
++
++int main()
++{
++    test_mixer();
++
++    if (failures != 0) {
++        printf("%d check(s) failed\n", failures);
++        return 1;
++    }
++    printf("all checks passed\n");
++    return 0;
++}
+diff --git a/Tools/sub_vectored6/README.md b/Tools/sub_vectored6/README.md
+new file mode 100644
+--- /dev/null
++++ b/Tools/sub_vectored6/README.md
+@@ -0,0 +1,49 @@
++# sub_vectored6
++
++Host-side self-test for the vehicle-independent piece of the 6-thruster
++vectored ArduSub build:
++
++- `libraries/AP_Motors/AP_Motors6DOF_Vectored6.*` — geometric 6x6 mixer
++
++The mixer has no ArduPilot or HAL dependencies, so it can be compiled with a
++normal host compiler.  This is a maths/test harness, not firmware.
++
++## Build and run
++
++From the ArduPilot root:
++
++```bash
++g++ -std=c++11 -O2 -Wall -Wextra -I libraries \
++    Tools/sub_vectored6/vectored6_selftest.cpp \
++    libraries/AP_Motors/AP_Motors6DOF_Vectored6.cpp \
++    -o vectored6_selftest
++./vectored6_selftest
++```
++
++Expected tail:
++
++```
++worst wrench reconstruction error: 4.52e-007
++all checks passed
++```
++
++The program exits non-zero if any check fails.
++
++## What is checked
++
++- the 6x6 wrench matrix builds and inverts;
++- every virtual axis reaches full scale on at least one motor;
++- a full heave command drives only the four corner thrusters, all upwards;
++- a positive yaw command uses only the two side thrusters;
++- 20,000 random six-axis commands never exceed +-1 on any motor;
++- unsaturated commands reconstruct the requested wrench exactly (to float
++  precision);
++- when the command is too large, surge/sway are reduced first and attitude and
++  heave stay exact; otherwise the whole command is scaled.
++
++## Changing the geometry
++
++Edit `geometry()` in
++`libraries/AP_Motors/AP_Motors6DOF_Vectored6.cpp` (ArduPilot body frame, metres,
++unit thrust direction).  Rebuild and rerun this test; a mistyped geometry makes
++`build()` fail or the reconstruction checks fail.
