@@ -1,5 +1,9 @@
 # 6 推矢量 ROV：ArduSub 自定义混控
 
+<p align="center">
+  <img src="ROV_Photo.jpg" alt="6 推矢量 ROV：4 个 45° 角推 + 2 个侧推" width="720">
+</p>
+
 本仓库只包含对 **ArduPilot ArduSub 4.8** 的混控改动，不包含完整 ArduPilot
 源码（完整源码约 521 MB，且子模块很大）。目标机架为 6 推矢量 ROV：
 
